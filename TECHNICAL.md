@@ -9,6 +9,7 @@ output it produced. Everything else is background. Where the two disagree,
 believe the measurement.
 
 - [Why the firmware leaves the BAR small](#why-the-firmware-leaves-the-bar-small)
+- [Above 4G Decoding is not the thing to check](#above-4g-decoding-is-not-the-thing-to-check)
 - [Why an Arc Pro works and a consumer Arc does not](#why-an-arc-pro-works-and-a-consumer-arc-does-not)
 - [The Resizable BAR capability](#the-resizable-bar-capability)
 - [Bridge window registers](#bridge-window-registers)
@@ -38,6 +39,22 @@ So on a machine like this there is nothing broken to repair. There is a register
 nobody writes. This procedure writes it, and then has to fix up the bridge
 windows by hand because the firmware already finished its own resource
 assignment on the old assumption.
+
+---
+
+## Above 4G Decoding is not the thing to check
+
+The BIOS option governs where the firmware is willing to place 64-bit BARs
+during POST and whether it describes that space to the operating system. It is
+not a switch for Resizable BAR, and it is not a reliable indicator of whether
+usable space above 4 GiB exists.
+
+**Measured.** The verified machine has Above 4G Decoding **disabled** and
+publishes four MMIO windows above 4 GiB regardless, one per host bridge, each
+256 GiB.
+
+What matters is what the firmware actually publishes, which is visible in
+`/proc/iomem` as root. An unprivileged read returns zeroes.
 
 ---
 

@@ -1,209 +1,139 @@
 # intel-arc-win-4g
 
-A large Resizable BAR for an Intel Arc card under **Windows**, on a machine whose
-firmware will not set one up. No firmware modification, no NVRAM edit, no
-compiled tool — a stock UEFI Shell and fifteen `mm` commands.
+A large Resizable BAR for an Intel Arc card under **Windows**, on a machine
+whose firmware will not set one up. A stock UEFI Shell and fifteen `mm`
+commands. No firmware modification.
 
 Why it works and what was measured: [TECHNICAL.md](TECHNICAL.md).
-
-For the same problem on **Linux**, see
-[hp-rebar-sleeper-system](https://github.com/the13th-undecimber/hp-rebar-sleeper-system),
-which is a finished tool rather than a procedure.
-
-- [Read this first](#read-this-first)
-- [Does your machine qualify?](#does-your-machine-qualify)
-- [What you need](#what-you-need)
-- [The procedure](#the-procedure)
-- [Worked example](#worked-example)
-- [Automating it](#automating-it)
-- [Verified](#verified)
-- [Limits](#limits)
-- [License and credits](#license-and-credits)
+For the same problem on Linux:
+[hp-rebar-sleeper-system](https://github.com/the13th-undecimber/hp-rebar-sleeper-system).
 
 ---
 
-## Read this first
+## Requirements
 
-1. **This is a procedure, not a tool.** Every address here is specific to one
-   machine and one slot. You work out your own. Copying the numbers below onto a
-   different machine writes to whatever device happens to live at that address.
-2. **One machine has been verified.** A Lenovo ThinkStation P520 with an Arc
-   A310. Nothing else has been tried.
-3. **You need a second graphics card.** The Arc card being resized cannot be the
-   one driving your display. This is not a preference; the machine hangs.
-4. **It does not persist.** The BAR resets at every power-off. Every boot goes
-   through the UEFI Shell.
-
-Nothing is written to firmware. Everything happens in PCI configuration space,
-which is volatile: if anything goes wrong, cut the power and the machine comes
-back exactly as it was.
-
----
-
-## Does your machine qualify?
-
-Three conditions. Check all three before starting.
-
-**1. Your firmware already publishes an MMIO window above 4 GiB.**
-
-This is the one that decides it. Boot a Linux live USB and run:
+**Your firmware already publishes an MMIO window above 4 GiB.** From a Linux
+live USB:
 
     sudo grep "PCI Bus" /proc/iomem
 
-If you see a line starting at or above `100000000`, you have one. If every line
-is below 4 GiB, this procedure will not work on your machine as written — see
-[TECHNICAL.md](TECHNICAL.md#machines-with-no-window-above-4-gib).
+A line starting at or above `100000000` means yes. Ignore the **Above 4G
+Decoding** setting in your BIOS; it does not answer this.
 
-Read it as root. An unprivileged user gets zeroes.
+**A second graphics card, set as the primary display device**, with your monitor
+attached to it.
 
-Do not go by the **Above 4G Decoding** setting in your BIOS. The verified
-machine has it **disabled** and publishes four such windows regardless.
+**Secure Boot off.**
 
-**2. You have a second graphics card, and it drives the display.**
-
-Any card. On the verified machine an NVIDIA GT 1030 does the job. Set your BIOS
-so that card is the primary display device, and attach your monitor to it.
-
-**3. Your card's BAR is actually small.**
-
-    sudo setpci -s <bdf> 428.l
-
-`00000822` means 256 MiB and nobody has resized it. An Arc Pro B60 reads
-`00000f22` — 32 GiB, already large, and it needs none of this.
+**A UEFI Shell on a FAT32 stick** as `\EFI\BOOT\BOOTX64.EFI`. On Debian or
+Ubuntu: `sudo apt install efi-shell-x64`.
 
 ---
 
-## What you need
+## Do not
 
-- **A UEFI Shell on a USB stick.** The full build, not the minimal one: the
-  minimal build has no `mm`. On Debian or Ubuntu, `sudo apt install
-  efi-shell-x64` gives you `/usr/share/efi-shell-x64/shellx64.efi`. Copy it to a
-  FAT32 stick as `\EFI\BOOT\BOOTX64.EFI`.
-- **Secure Boot turned off.** An unsigned shell will not start otherwise.
-  **Check BitLocker first** — `manage-bde -status` — because changing Secure
-  Boot on an encrypted volume asks for your recovery key at the next boot. This
-  is the only step here that is not undone by a power cycle.
-- **A Linux live USB**, for the survey in step 1.
+- **Do not copy the addresses in the worked example.** They are one machine's.
+  On another machine they point at some other device.
+- **Do not resize the card that is driving your display.** The machine hangs.
+- **Do not disable Secure Boot before checking BitLocker** (`manage-bde
+  -status`). This is the only step here a power cycle will not undo.
+- **Do not use the minimal UEFI Shell build.** It has no `mm`.
+- **Do not read bridge windows back with `lspci`.** Use `setpci`.
+- **Do not run `mm` without `-n` when reading.**
+- **Do not write anything before the address check in step 5 passes.**
 
 ---
 
-## The procedure
+## Procedure
 
-### Step 1 — Survey the machine
+### 1. Survey, from Linux
 
-From Linux, with the Arc drivers held back so nothing has touched the card:
-
-    # boot the live USB with:  modprobe.blacklist=i915,xe
+Boot the live USB with `modprobe.blacklist=i915,xe`.
 
     ARC=$(lspci -Dn | awk '$2 ~ /^03/ && $3 ~ /^8086:/ {print $1; exit}')
     echo "$ARC"
-    sudo setpci -s "$ARC" 428.l                              # current size
-    cat /sys/bus/pci/devices/$ARC/resource2_resize           # sizes it accepts
-    readlink -f /sys/bus/pci/devices/$ARC                    # the bridge chain
-    sudo grep "PCI Bus" /proc/iomem                          # the windows
-    lspci -tv                                                # the topology
+    sudo setpci -s "$ARC" 428.l                        # current size
+    cat /sys/bus/pci/devices/$ARC/resource2_resize     # sizes it accepts
+    readlink -f /sys/bus/pci/devices/$ARC              # the bridge chain
+    sudo grep "PCI Bus" /proc/iomem                    # the windows
+    lspci -tv
 
-From `readlink` you get the chain of bridges between the host bridge and the
-card. Arc cards contain a PCIe switch, so expect **three** bridges: the root
-port, the switch's upstream port, and the switch's downstream port. Every one of
-them needs its window moved.
-
-Check whether the switch's upstream port has a BAR of its own:
+Expect **three** bridges between the host bridge and the card. Check whether the
+switch's upstream port has a BAR of its own:
 
     sudo lspci -vv -s <switch upstream bdf> | grep -i "Region 0"
 
-On the verified machine it is 8 MiB, and it has to be placed too.
+### 2. Work out the values
 
-### Step 2 — Choose an address and work out the values
+Pick a range inside the host bridge window your card sits under, aligned to the
+BAR size. All three bridges get a window; the parent's is larger than the
+child's by at least the switch's own BAR.
 
-Pick a range inside the host bridge window that your card sits under, aligned to
-the BAR size you are asking for. The arithmetic for the bridge registers is in
-[TECHNICAL.md](TECHNICAL.md#bridge-window-registers); the short version is:
-
-| Offset | Width | What |
+| Offset | Width | Field |
 |---|---|---|
 | `0x24` | 32-bit | prefetchable base (low 16) and limit (high 16) |
 | `0x28` | 32-bit | prefetchable base, upper 32 bits |
 | `0x2C` | 32-bit | prefetchable limit, upper 32 bits |
 
-The parent's window must be **larger** than the child's if the switch has a BAR
-of its own, because that BAR lives inside the parent's window and outside the
-child's.
+Arithmetic: [TECHNICAL.md](TECHNICAL.md#bridge-window-registers).
 
-### Step 3 — Check the values in Linux first
-
-Do not take the arithmetic to the shell untested. Write the same values with
-`setpci` and read them back:
+### 3. Check the values in Linux
 
     sudo setpci -s <bridge> 24.l=<value>
     sudo setpci -s <bridge> 24.l
 
-**Read them back with `setpci`, not `lspci`.** `lspci` shows the kernel's
-bookkeeping for bridge windows, which does not know about writes made behind its
-back, so it will keep showing the old values and look like a failure.
+Read every register back before going further.
 
-A mistake found here costs nothing. The same mistake found in the shell costs a
-reboot and tells you nothing about why.
+### 4. Write the script
 
-### Step 4 — Write the script
-
-Put the writes in a `.nsh` script. `mm` addresses in PCIE mode are built as:
+`mm` addresses in PCIE mode:
 
     (Bus << 28) | (Device << 20) | (Function << 12) | Register
 
-So `b5:00.0` register `0x428` is `0xB50000428`.
+Order: card's memory decode off, ReBAR control, card's BAR, switch's BAR, then
+the three bridge windows parent to child. Start the file with `echo -off` and
+use no `echo` statements.
 
-Order: disable the card's memory decode, write the ReBAR control, move the
-card's BAR, move the switch's BAR, then the three bridge windows from parent to
-child.
+The Windows EFI System Partition is a convenient place for it, writable from
+Windows with `mountvol X: /S`.
 
-**Keep the script silent.** Start it with `echo -off` and use no `echo`
-statements. On the verified machine this is not strictly needed, but anything
-that writes to the console after the card stops decoding is a hazard if you ever
-run this with the target card as the display.
+### 5. Run it
 
-Put the script somewhere the shell can reach. The Windows EFI System Partition
-works and is writable from Windows:
-
-    mountvol X: /S
-
-### Step 5 — Run it
-
-Boot the UEFI Shell. **Verify the addressing before writing anything:**
+Boot the shell. Check the addressing first:
 
     mm 0x<bus>0000000 -pcie -w 4 -n
 
-This should return your card's device and vendor ID — `56A68086` for an A310. If
-it does not, your address arithmetic is wrong; stop.
+This must return your card's device and vendor ID — `56A68086` for an A310. If
+it does not, stop.
 
-`-n` reads without entering the interactive editor. Without it, `mm` displays
-the value and then waits for a new one, and anything you type next is read as
-that value.
-
-Then run the script and launch Windows:
+Then:
 
     fs3:\rebar.nsh
     fs3:\EFI\Microsoft\Boot\bootmgfw.efi
 
-`map -r` lists the filesystems; the Windows ESP is the one with
-`\EFI\Microsoft\Boot\bootmgfw.efi` on it.
+`map -r` lists the filesystems. The Windows ESP is the one holding
+`\EFI\Microsoft\Boot\bootmgfw.efi`.
+
+### 6. Automate it
+
+`startup.nsh` at the root of the shell's USB stick runs by itself. Booting the
+stick is then the whole procedure.
+
+    echo -off
+    fs3:\rebar.nsh
+    fs3:\EFI\Microsoft\Boot\bootmgfw.efi
+
+**ESC** during the countdown skips it.
 
 ---
 
 ## Worked example
 
-**These values are for one machine. They are here to show the shape of the
-answer, not to be copied.**
-
-Lenovo ThinkStation P520, Arc A310 at `b5:00.0` in slot 4, GT 1030 driving the
-display from slot 2.
-
-Bridge chain and the host bridge window it sits under:
+One machine's values, to show the shape of the answer. Lenovo ThinkStation P520,
+Arc A310 at `b5:00.0` in slot 4, GT 1030 driving the display from slot 2.
 
     pci0000:b2 → b2:00.0 → b3:00.0 → b4:01.0 → b5:00.0 (A310)
-    host bridge window: 0x4C000000000 – 0x4FFFFFFFFFF  (256 GiB, empty)
-
-Target layout:
+    host bridge window: 0x4C000000000 – 0x4FFFFFFFFFF
 
 | What | Range |
 |---|---|
@@ -211,7 +141,7 @@ Target layout:
 | `b3:00.0` window | `4C000000000` – `4C0FFFFFFFF` (4 GiB) |
 | `b4:01.0` window | `4C000000000` – `4C0FFFFFFFF` (4 GiB) |
 | switch's own BAR0 | `4C100000000` (8 MiB) |
-| A310 BAR2 | `4C000000000` (4 GiB) |
+| A310 BAR 2 | `4C000000000` (4 GiB) |
 
 `rebar.nsh`:
 
@@ -234,64 +164,37 @@ Target layout:
 
 ---
 
-## Automating it
-
-A file named `startup.nsh` at the root of the shell's own USB stick runs
-automatically when the shell starts. Three lines turn the whole thing into
-"choose the USB stick in the boot menu":
-
-    echo -off
-    fs3:\rebar.nsh
-    fs3:\EFI\Microsoft\Boot\bootmgfw.efi
-
-Press **ESC** during the countdown to skip it and get a prompt.
-
----
-
 ## Verified
 
-**Lenovo ThinkStation P520** — Xeon W-2123, 32 GB, Windows 11 25H2, Intel
-graphics driver 32.0.101.9175, Secure Boot off, Above 4G Decoding **disabled**.
+**Lenovo ThinkStation P520** — Xeon W-2123, 32 GB, Windows 11 25H2, Intel driver
+32.0.101.9175, Secure Boot off, Above 4G Decoding disabled. **Arc A310** in slot
+4, **GT 1030** in slot 2 driving the display.
 
-**Arc A310** in PCIe slot 4, **GT 1030** in slot 2 driving the display.
+**Result:** BAR 2 at 4 GiB. Intel Graphics Software reports **Resizable BAR:
+enabled**. No warning in Device Manager. oneAPI enumerates the card and Blender's
+Cycles renders on it.
 
-**Result:** BAR 2 at 4 GiB. Intel's own Graphics Software reports **Resizable
-BAR: enabled**. No warning on the device in Device Manager. oneAPI enumerates
-the card and Blender's Cycles renders on it.
+**Nothing else has been tested.** One machine, a handful of boots. Not tested:
+sustained load, sleep and resume, Windows Update, machines with no MMIO window
+above 4 GiB.
 
-Nothing else has been tested.
+**The BAR resets at every power-off.** Every boot goes through the shell.
 
----
-
-## Limits
-
-- **It needs a second graphics card.** Disabling the memory decode of the card
-  that is driving the display hangs the machine. Three ways around it were tried
-  and all three hung at the same instruction:
-  [TECHNICAL.md](TECHNICAL.md#you-cannot-touch-the-display-card).
-- **It does not survive a power cycle.** Every boot goes through the shell.
-- **It needs Secure Boot off**, to run an unsigned shell.
-- **Not tested:** sustained load over hours, sleep and resume, Windows Update,
-  or any machine other than the one above.
-- **Machines with no MMIO window above 4 GiB** need more than this — probably
-  ACPI work. Untested.
+Nothing is written to firmware. Cut the power and the machine is as it was.
 
 ---
 
 ## License and credits
 
-Released under [CC0 1.0](LICENSE). Do what you like with it. No attribution
-required.
+Released under [CC0 1.0](LICENSE). No attribution required.
 
-Written with the help of Claude (Anthropic), which did the register arithmetic
-and most of the log reading.
+Written with the help of Claude (Anthropic).
 
 Prior art: a
 [report on the ReBarUEFI discussions](https://github.com/xCuri0/ReBarUEFI/discussions/410)
-describes getting a large BAR under Windows on a Dell Precision 5820 without
-flashing, using a purpose-built EFI program and an NVRAM change. The approach
-here needs neither, because the firmware on this machine already publishes the
-address space; see [TECHNICAL.md](TECHNICAL.md#comparison-with-the-dell-5820-method).
+does the same thing on a Dell Precision 5820 with a purpose-built EFI program
+and an NVRAM change. Comparison:
+[TECHNICAL.md](TECHNICAL.md#comparison-with-the-dell-5820-method).
 
 If this works on a machine not listed above, or fails on one, an issue saying so
 would be useful.
