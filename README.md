@@ -34,6 +34,9 @@ Ubuntu: `sudo apt install efi-shell-x64`.
 
 - **Do not copy the addresses in the worked example.** They are one machine's.
   On another machine they point at some other device.
+- **Do not reuse a script after adding, removing or moving any PCIe card.** The
+  bus numbers in it can change, and it will then write to whatever is at the old
+  address without complaining. Generate it again.
 - **Do not resize the card that is driving your display.** The machine hangs.
 - **Do not disable Secure Boot before checking BitLocker** (`manage-bde
   -status`). This is the only step here a power cycle will not undo.
@@ -45,6 +48,22 @@ Ubuntu: `sudo apt install efi-shell-x64`.
 ---
 
 ## Procedure
+
+### 0. Generate the script
+
+From the live USB, booted with `modprobe.blacklist=i915,xe`, in the hardware
+configuration you are going to use:
+
+    sudo bash ./gen-rebar-nsh.sh
+
+It reads the machine's PCI layout and writes `rebar.nsh`. It changes nothing.
+It prints the addresses it chose, the `setpci` commands to check them with, and
+the one `mm` read that confirms the addressing before you write anything.
+
+Options: `-o <dir>` where to write, `-d <bdf>` which card, `-m <n>` cap the BAR
+at 2^n MiB.
+
+Steps 1 to 3 are the same work by hand. Step 5 onward applies either way.
 
 ### 1. Survey, from Linux
 
@@ -116,14 +135,18 @@ Then:
 
 ### 6. Automate it
 
-`startup.nsh` at the root of the shell's USB stick runs by itself. Booting the
-stick is then the whole procedure.
+Put `rebar.nsh` and [`startup.nsh`](startup.nsh) at the root of the shell's USB
+stick. `startup.nsh` runs by itself, so booting the stick is the whole
+procedure. **ESC** during the countdown skips it.
 
-    echo -off
-    fs3:\rebar.nsh
-    fs3:\EFI\Microsoft\Boot\bootmgfw.efi
+Keep both files on the shell stick and refer to `rebar.nsh` with no `fs`
+number. Filesystem numbering shifts when you add or remove a card, so
+`fs3:\rebar.nsh` stops resolving; a relative name follows the stick the shell
+booted from. The supplied `startup.nsh` searches `fs0` to `fs5` for the Windows
+boot manager for the same reason.
 
-**ESC** during the countdown skips it.
+This survives renumbering. It does not survive **renumbering of the PCI buses** —
+see the second entry under [Do not](#do-not).
 
 ---
 

@@ -232,11 +232,17 @@ The test: BIOS video priority set to the A310's slot, monitor on the A310, GT
 `mm 0xB50000004 0x0000`, the memory-decode disable, which is the first write in
 the script.
 
-| Attempt | Console output after the write | GOP disconnected first | Result |
-|---|---|---|---|
-| 1 | `echo` statements present | no | hang |
-| 2 | silent | yes (`disconnect`, returned Success) | hang |
-| 3 | silent | no | hang |
+| Attempt | Console output after the write | GOP disconnected first | How invoked | Result |
+|---|---|---|---|---|
+| 1 | `echo` statements present | no | by hand | hang |
+| 2 | silent | yes (`disconnect`, returned Success) | by hand | hang |
+| 3 | silent | no | by hand | hang |
+| 4 | silent | no | `startup.nsh`, automatic | hang |
+
+Attempt 4 was run deliberately, after the automation was in place, to find out
+whether the realistic accident — a configuration changed, the stick booted, and
+nothing typed — fails any differently. It does not. Same instruction, same hang,
+and the same recovery: pull the stick, cut the power, put the card back.
 
 Attempt 2 is the interesting one. `disconnect <handle>` on the card's Graphics
 Output Protocol handle succeeded and behaved exactly as intended — the console
@@ -250,7 +256,7 @@ could no longer execute commands at all (a blind `reset` did nothing), and
 during the hang the keyboard's Caps Lock LED still toggled, slowly. Something in
 firmware was still running and something else was wedged.
 
-**The same rule has now appeared four times across two machines and two
+**The same rule has now appeared five times across two machines and two
 operating systems:**
 
 | Machine | How | Target | Result |
@@ -258,7 +264,8 @@ operating systems:**
 | HP Z240 | UEFI Shell `mm` | primary GPU | hang |
 | HP Z240 | UEFI Shell `mm` | secondary GPU | fine |
 | HP Z240 | Linux, driver unbind | primary B580 | blackout, hang |
-| Lenovo P520 | UEFI Shell `mm` | primary A310 | hang |
+| Lenovo P520 | UEFI Shell `mm`, by hand | primary A310 | hang |
+| Lenovo P520 | UEFI Shell `startup.nsh`, automatic | primary A310 | hang |
 
 The Linux side of this project solves the same problem differently — it asks
 plymouth to quit and unbinds simpledrm before moving the BAR, which hands the
@@ -292,6 +299,65 @@ bridge's `_CRS`?**
   sees them, which is a much larger undertaking.
 
 Untested. It cannot be answered on the P520, whose `_CRS` covers the range used.
+
+---
+
+## What a configuration change moves, and what it does not
+
+Every address in the generated script contains a PCI bus number. A `.nsh` script
+cannot read a register and branch on it, so there is no way for the script to
+notice that a bus number has moved; it writes to the old address regardless of
+what is now there. The failure is silent.
+
+The damage is bounded. Every register involved is volatile: cut the power and
+the machine is as it was. The worst case is that Windows does not start until
+the shell stick is removed and the machine power-cycled.
+
+### Filesystem numbering does move
+
+The UEFI Shell numbers FAT volumes `fs0`, `fs1` and so on at every boot. Adding
+or removing any card that carries a FAT partition shifts them, so an absolute
+`fs3:\rebar.nsh` stops resolving.
+
+Two changes remove that dependency:
+
+- Keep `rebar.nsh` on the shell's own stick and call it with no `fs` prefix. When
+  `startup.nsh` runs, the working directory is the volume the shell booted from,
+  so a relative name follows the stick.
+- Search `fs0` to `fs5` for `\EFI\Microsoft\Boot\bootmgfw.efi` with `if exist`
+  rather than naming one.
+
+**Both verified on the P520** across three configurations, including two with a
+FAT-carrying card removed.
+
+**This traded a loud failure for a quiet one.** The missing-file error used to
+stop the script before it wrote anything. Nothing stops it now, which is why
+regenerating after a hardware change is the procedure rather than a suggestion.
+
+### Bus numbering did not move on the P520
+
+Measured on the P520, A310 in slot 4 throughout, firmware slot enumeration order
+2 → 4 → 1 → 3 → 6 → 5:
+
+| Card removed | Position in enumeration order | A310's bus |
+|---|---|---|
+| x1 NVMe adapter | after the A310 | `b5` |
+| x4 NVMe adapter | after the A310 | `b5` |
+| GT 1030, slot 2 | **before the A310** | `b5` |
+
+Three removals, one of them ahead of the card in enumeration order, and the
+chain stayed `b2 → b3 → b4 → b5`. This firmware assigns each slot a fixed bus
+range instead of packing numbers across populated slots, which the high starting
+number is consistent with.
+
+Do not generalise it:
+
+- The card itself never moved slot. A different slot is a different root port
+  and a different bus range.
+- One machine's firmware. Packing bus numbers across populated slots is ordinary
+  behaviour elsewhere, and consumer boards commonly do it.
+
+So the rule stays as written. Regenerating costs one command.
 
 ---
 
