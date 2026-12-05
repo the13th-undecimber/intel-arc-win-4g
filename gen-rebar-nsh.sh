@@ -5,8 +5,19 @@
 #   sudo bash ./gen-rebar-nsh.sh              write rebar.nsh here
 #   sudo bash ./gen-rebar-nsh.sh -o /mnt/usb  write it somewhere else
 #   sudo bash ./gen-rebar-nsh.sh -d 0000:b5:00.0
+#   sudo bash ./gen-rebar-nsh.sh -b 0x400000000   place it at this address
 #
 # Nothing is changed. This only reads.
+#
+# -b is for machines whose firmware publishes no MMIO window above 4 GiB. The
+# address then lies outside everything ACPI describes. Linux reaches it with
+# pci=nocrs. Windows does not: it puts the BAR back inside the declared window
+# and reprograms the Resizable BAR to a size that fits there, measured on an
+# HP Z230. Getting such a machine working under Windows means declaring the
+# window in ACPI first, which is what the no-4g repository is for; pass that
+# window's base here. Without -b on such a machine the script prints an address
+# that would fit and stops, so that nothing is placed outside ACPI without you
+# saying so.
 #
 # Run it on the machine you are going to use, in the configuration you are
 # going to use, with the Arc drivers held back:
@@ -22,12 +33,16 @@ set -u
 OUT=.
 DEV=
 MAXIDX=
+DECODEOFF=0
+FORCEBASE=
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) OUT=$2; shift 2 ;;
         -d) DEV=$2; shift 2 ;;
         -m) MAXIDX=$2; shift 2 ;;
+        -b) FORCEBASE=$2; shift 2 ;;
+        -x) DECODEOFF=1; shift ;;
         -h|--help)
             awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"
             exit 0 ;;
@@ -57,8 +72,7 @@ cfg32() {
 
 # ------------------------------------------------------------------ device ---
 
-# Linux resource flags we care about.
-F_MEM=0x200
+# The Linux resource flag we care about.
 F_PREFETCH=0x2000
 
 # Is line N of this device's resource file a prefetchable memory BAR that holds
@@ -168,9 +182,21 @@ while IFS= read -r line; do
     fi
 done < "$IOMEM"
 
-[ -n "$WSTART" ] || die \
-"this machine publishes no MMIO window above 4 GiB for host bridge $ROOTBUS.
-       The procedure in the README does not cover that case."
+# How far the processor can address at all. Nothing may be placed beyond this,
+# published or not: the hardware simply does not decode it.
+PABITS=$(awk '/^address sizes/ {print $4; exit}' "$SYSROOT/proc/cpuinfo" \
+         2>/dev/null) || PABITS=
+case "$PABITS" in ''|*[!0-9]*) PABITS=39 ;; esac
+PALIMIT=$(( (1 << PABITS) - 1 ))
+
+OUTSIDE=0
+if [ -z "$WSTART" ]; then
+    # No window above 4 GiB anywhere in this host bridge's ACPI description.
+    # Anything we place up there is outside what the firmware declared.
+    OUTSIDE=1
+    WSTART=$(( 1 << 32 ))
+    WEND=$PALIMIT
+fi
 
 # ------------------------------------------------------------------ layout ---
 
@@ -261,6 +287,45 @@ while :; do
     [ "$clash" = 0 ] && break
 done
 
+# Outside the firmware's description, nothing is chosen on the script's own
+# authority. It says where the block would fit and stops until told.
+if [ "$OUTSIDE" = 1 ]; then
+    if [ -z "$FORCEBASE" ]; then
+        say "$DEV needs $(human $TOTAL), and host bridge $ROOTBUS publishes no"
+        say "MMIO window above 4 GiB. Any address up there is outside ACPI."
+        say
+        say "This processor addresses $PABITS bits (up to 0x$(printf %X $PALIMIT))."
+        say "Nothing else occupies 0x$(printf %X $BASE)-0x$(printf %X $(( BASE + TOTAL - 1 )))."
+        [ -n "$OCCUPIED" ] && say "Stepped over:$OCCUPIED"
+        say
+        say "If that is where you want it:"
+        say "  $0 -b 0x$(printf %X $BASE)"
+        say
+        say "Linux reaches such addresses with pci=nocrs. Windows does not:"
+        say "it puts the BAR back inside the declared window and reprograms"
+        say "the Resizable BAR to a size that fits there. For Windows, declare"
+        say "the window in ACPI first (see the no-4g repository) and pass that"
+        say "window's base here instead."
+        say
+        say "Either way, check the value with setpci from Linux first; a power"
+        say "cycle undoes it."
+        exit 3
+    fi
+    case "$FORCEBASE" in
+        0x*|0X*) case "${FORCEBASE#0[xX]}" in *[!0-9a-fA-F]*|'')
+                     die "-b: not a hex number: $FORCEBASE" ;; esac ;;
+        *[!0-9]*|'') die "-b: not a number: $FORCEBASE" ;;
+    esac
+    want=$(( FORCEBASE ))
+    [ $(( want % TOTAL )) -eq 0 ] || die \
+"-b 0x$(printf %X $want) is not aligned to $(human $TOTAL). Use 0x$(printf %X "$(roundup "$want" "$TOTAL")")."
+    [ "$want" -ge $(( 1 << 32 )) ] || die "-b must be at or above 4 GiB"
+    [ $(( want + TOTAL - 1 )) -le "$PALIMIT" ] || die \
+"-b 0x$(printf %X $want) plus $(human $TOTAL) runs past this processor's
+       $PABITS-bit limit of 0x$(printf %X $PALIMIT). The hardware cannot decode it."
+    BASE=$want
+fi
+
 # --------------------------------------------------------------------- out ---
 
 # mm addresses in PCIE mode: (bus << 28) | (dev << 20) | (func << 12) | reg
@@ -269,7 +334,7 @@ mmaddr() {
     bdf=${bdf#*:}
     b=0x${bdf%%:*}; bdf=${bdf#*:}
     d=0x${bdf%%.*}; f=0x${bdf##*.}
-    printf '0x%X\n' $(( (b << 28) | (d << 20) | (f << 12) + reg ))
+    printf '0x%X\n' $(( (b << 28) | (d << 20) | (f << 12) | reg ))
 }
 
 # Prefetchable base/limit pair, packed into one 32-bit write at 0x24.
@@ -287,7 +352,14 @@ exec 3>"$OUTFILE" || die "cannot write $OUTFILE"
 printf '# generated by gen-rebar-nsh.sh for one specific machine\n'
 printf '# %s : BAR 2 %s -> %s at 0x%X\n' \
     "$DEV" "$(human $(( 1 << (CURIDX + 20) )))" "$(human $BARSIZE)" "$BASE"
+if [ "$OUTSIDE" = 1 ]; then
+printf '# host bridge %s publishes NO window above 4 GiB. This address is\n' "$ROOTBUS"
+printf '# outside everything ACPI describes, chosen by hand with -b.\n'
+printf '# Windows will not use it unless a patched DSDT declares a window\n'
+printf '# that contains it (see the no-4g repository).\n'
+else
 printf '# host bridge %s window 0x%X-0x%X\n' "$ROOTBUS" "$WSTART" "$WEND"
+fi
 printf '#\n'
 printf '# check first, by hand, that this returns %s:\n' "$VENDEV"
 printf '#     mm %s -pcie -w 4 -n\n' "$(mmaddr "$DEV" 0)"
@@ -296,10 +368,20 @@ printf '# the bus numbers below are this configuration only. move any PCIe\n'
 printf '# card and they can change. generate this again when that happens.\n'
 printf 'echo -off\n'
 
+# Clearing the card's memory decode first is what the specification asks for
+# before a BAR is resized. On two machines it hangs the firmware instead: the
+# card is still one of its console devices, and disconnecting its GOP does not
+# change that. Two other machines were fine without it. So it is off unless
+# asked for.
+if [ "$DECODEOFF" = 1 ]; then
 printf 'mm %s 0x0000     -pcie -w 2\n' "$(mmaddr "$DEV" 0x04)"
+fi
 printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$DEV" 0x428)" \
     $(( (0x$CURCTL & ~0x3f00) | (IDX << 8) ))
-printf 'mm %s 0x00000000 -pcie -w 4\n' "$(mmaddr "$DEV" 0x18)"
+# The low half of a 64-bit BAR carries bits 31:4 of the address. That is zero
+# only while the base is 4 GiB aligned, which it always is when the BAR itself
+# is that large, and not otherwise. The bottom four bits are read-only.
+printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$DEV" 0x18)" $(( BASE & 0xFFFFFFF0 ))
 printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$DEV" 0x1C)" $(( BASE >> 32 ))
 
 set -- $BRIDGES
@@ -308,7 +390,8 @@ for sz in $SIZES; do
     eval "br=\${$i}"
     at=$(echo $OWNAT | cut -d' ' -f$i)
     if [ "$at" != 0 ]; then
-        printf 'mm %s 0x00000000 -pcie -w 4\n' "$(mmaddr "$br" 0x10)"
+        printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$br" 0x10)" \
+            $(( (BASE + at) & 0xFFFFFFF0 ))
         printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$br" 0x14)" \
             $(( (BASE + at) >> 32 ))
     fi
@@ -319,11 +402,17 @@ set -- $BRIDGES
 i=1
 for sz in $SIZES; do
     eval "br=\${$i}"
-    printf 'mm %s %s -pcie -w 4\n' "$(mmaddr "$br" 0x24)" \
-        "$(baselimit "$BASE" "$sz")"
+    # The upper halves go first. 0x24 carries bits 31:20 of both base and
+    # limit, so writing it while 0x28/0x2C still hold the firmware's values
+    # makes the bridge claim 0x00000000-0xFFFFFFFF for an instant — the whole
+    # 32-bit MMIO space, including the console and the disk controller. That
+    # hangs the machine. In this order the window only ever points somewhere
+    # harmless until the last write completes it.
     printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$br" 0x28)" $(( BASE >> 32 ))
     printf 'mm %s 0x%08X -pcie -w 4\n' "$(mmaddr "$br" 0x2C)" \
         $(( (BASE + sz - 1) >> 32 ))
+    printf 'mm %s %s -pcie -w 4\n' "$(mmaddr "$br" 0x24)" \
+        "$(baselimit "$BASE" "$sz")"
     i=$(( i + 1 ))
 done
 } >&3
@@ -333,7 +422,12 @@ exec 3>&-
 
 say "device        $DEV  ($VENDEV)"
 say "BAR 2         $(human $(( 1 << (CURIDX + 20) ))) -> $(human $BARSIZE)"
-say "host bridge   $ROOTBUS, window 0x$(printf %X $WSTART)-0x$(printf %X $WEND)"
+if [ "$OUTSIDE" = 1 ]; then
+    say "host bridge   $ROOTBUS, NO window above 4 GiB ($PABITS-bit processor)"
+    say "placement     OUTSIDE ACPI, by hand (-b)"
+else
+    say "host bridge   $ROOTBUS, window 0x$(printf %X $WSTART)-0x$(printf %X $WEND)"
+fi
 say "bridges       $BRIDGES"
 set -- $BRIDGES
 i=1
