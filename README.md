@@ -22,16 +22,21 @@ live USB:
 A line starting at or above `100000000` means yes. Ignore the **Above 4G
 Decoding** setting in your BIOS; it does not answer this.
 
-**A second graphics card, with your monitor attached to it.** It is only needed
-while the script runs: the card being resized has its memory decode cut and its
-BAR moved, which the firmware does not survive on the card it is drawing the
-console with. Once Windows is up, the Arc drives a display normally.
+**A second graphics card, with a display attached to it.** The card being
+resized drops off while its BAR moves. The second card carries the picture
+through that gap, which is what lets the shell session continue.
 
-Setting the BIOS video priority is not always enough to decide which card the
-firmware uses. On an HP Z230 the setting is offered and ignored — the card in
-the lowest-numbered slot gets the console regardless, and unplugging its monitor
-does not move it. On such a machine the Arc has to go in the higher-numbered
-slot physically.
+It does not have to be the one the firmware chose for its console. **Measured on
+an HP Z230**, where the Arc was the console device and could not be talked out
+of it: both cards were putting out a picture, the Arc blacked out when the
+script ran, the GT 1030 carried on, and the Arc came back and ended up as
+Windows' primary display.
+
+Do not expect the BIOS to decide which card the firmware uses. On that same
+Z230 the setup utility offers a primary VGA device per slot, the setting was
+pointed at the other card, and the firmware disregarded it — the console stayed
+with the card in the lower-numbered slot, and unplugging that card's monitor did
+not move it either.
 
 **Secure Boot off.**
 
@@ -47,7 +52,9 @@ Ubuntu: `sudo apt install efi-shell-x64`.
 - **Do not reuse a script after adding, removing or moving any PCIe card.** The
   bus numbers in it can change, and it will then write to whatever is at the old
   address without complaining. Generate it again.
-- **Do not resize the card that is driving your display.** The machine hangs.
+- **Do not clear the memory decode of the card driving the firmware console.**
+  The machine hangs outright. Moving that card's BAR is survivable — it blacks
+  out and comes back — but that one write is not.
 - **Do not write a bridge's `0x24` before its `0x28` and `0x2C`.** For the one
   instant between those writes the bridge claims almost the whole 32-bit MMIO
   space, including the console and the disk controller. Some machines survive

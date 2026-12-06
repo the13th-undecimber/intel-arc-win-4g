@@ -16,7 +16,7 @@ Everything else is background. Where the two disagree, believe the measurement.
 - [The order of the three writes](#the-order-of-the-three-writes)
 - [The switch inside the card](#the-switch-inside-the-card)
 - [Why Windows accepts it](#why-windows-accepts-it)
-- [You cannot touch the display card](#you-cannot-touch-the-display-card)
+- [The display card and the decode write](#the-display-card-and-the-decode-write)
 - [Machines with no window above 4 GiB](#machines-with-no-window-above-4-gib)
 - [Comparison with the Dell 5820 method](#comparison-with-the-dell-5820-method)
 - [The mm command](#the-mm-command)
@@ -116,7 +116,7 @@ changes, and the reason is sound: the size takes effect immediately, so a BAR
 that was valid a moment ago is now the wrong size at the old address. It is
 nonetheless left out of the generated script by default, because on the two
 machines where the card being resized was also the console device, that single
-write hung the firmware — see [below](#you-cannot-touch-the-display-card). Two
+write hung the firmware — see [below](#the-display-card-and-the-decode-write). Two
 other machines were fine without it. `-x` emits it.
 
 **Windows will reprogram this register.** If the size written here does not fit
@@ -263,7 +263,7 @@ Windows undoes the work. See [below](#machines-with-no-window-above-4-gib).
 
 ---
 
-## You cannot touch the display card
+## The display card and the decode write
 
 **Measured, and the firmest result here.** Disabling the memory decode of the
 graphics card that is currently driving the display hangs the machine, and no
@@ -314,6 +314,23 @@ wants it; the hardware here does not tolerate it on the console device; and on
 the machines where the target is not the console device, omitting it does no
 harm.
 
+### Moving the BAR of the console card is survivable
+
+The rule above is about that one write, not about the card. **Measured on an HP
+Z230**, where the firmware insists on using the Arc as its console and the
+generated script contains no decode-off write: both cards were driving a
+display, the A310 went dark the moment the script ran, the GT 1030 carried on
+uninterrupted, and the A310 came back by itself and was Windows' primary display
+afterwards. The run completed normally.
+
+What the firmware did between those two moments is not known. The observable
+part is that the console survived because a second card was still presenting
+one.
+
+So the second card is not there to take the console away from the Arc — on that
+machine nothing can. It is there so that something is still on screen while the
+Arc is not.
+
 The Linux side of this project solves the same problem differently — it asks
 plymouth to quit and unbinds simpledrm before moving the BAR, which hands the
 framebuffer back properly rather than pulling it out from underneath. There is
@@ -321,13 +338,18 @@ no equivalent move available from the shell.
 
 ### Choosing which card the firmware uses
 
-Not always a BIOS setting. **Measured on an HP Z230:** the setup utility offers
-a primary VGA choice per slot, and the firmware disregards it. The card in the
-lowest-numbered slot takes the console whatever the setting says, whatever the
-Option ROM launch policy says, and whether or not a monitor is plugged into it.
+Not always a BIOS setting. **Measured on an HP Z230**, with an A310 in slot 2
+and a GT 1030 in slot 4:
 
-Where that is the behaviour, the only way to keep the Arc out of the console's
-way is to put it in a higher-numbered slot than the other card.
+| What was set | What happened |
+|---|---|
+| Slot 4 marked "primary VGA device", slot 2 marked "non-boot device" | console came up on the slot 2 card |
+| Slot 2 card's Option ROM disabled | the device stayed enumerated; console unchanged |
+| Slot 2 card's monitor unplugged | nothing displayed anywhere during POST |
+
+So on that machine the setting is offered and disregarded, and the console
+follows the lower-numbered slot. Whether swapping the cards between slots moves
+it was not tried.
 
 **Untried:** redirecting the firmware console to a serial port, so that no
 graphics device is the console at all. The P520 has a COM header on the board,
