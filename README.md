@@ -1,12 +1,14 @@
 # intel-arc-win-4g
 
 A large Resizable BAR for an Intel Arc card under **Windows**, on a machine
-whose firmware will not set one up. A stock UEFI Shell and fifteen `mm`
+whose firmware will not set one up. A stock UEFI Shell and fourteen `mm`
 commands. No firmware modification.
 
 Why it works and what was measured: [TECHNICAL.md](TECHNICAL.md).
 For the same problem on Linux:
 [hp-rebar-sleeper-system](https://github.com/the13th-undecimber/hp-rebar-sleeper-system).
+If your firmware publishes **no** MMIO window above 4 GiB, this procedure is not
+enough on its own — see [below](#machines-with-no-window-above-4-gib).
 
 ---
 
@@ -20,8 +22,16 @@ live USB:
 A line starting at or above `100000000` means yes. Ignore the **Above 4G
 Decoding** setting in your BIOS; it does not answer this.
 
-**A second graphics card, set as the primary display device**, with your monitor
-attached to it.
+**A second graphics card, with your monitor attached to it.** It is only needed
+while the script runs: the card being resized has its memory decode cut and its
+BAR moved, which the firmware does not survive on the card it is drawing the
+console with. Once Windows is up, the Arc drives a display normally.
+
+Setting the BIOS video priority is not always enough to decide which card the
+firmware uses. On an HP Z230 the setting is offered and ignored — the card in
+the lowest-numbered slot gets the console regardless, and unplugging its monitor
+does not move it. On such a machine the Arc has to go in the higher-numbered
+slot physically.
 
 **Secure Boot off.**
 
@@ -38,6 +48,11 @@ Ubuntu: `sudo apt install efi-shell-x64`.
   bus numbers in it can change, and it will then write to whatever is at the old
   address without complaining. Generate it again.
 - **Do not resize the card that is driving your display.** The machine hangs.
+- **Do not write a bridge's `0x24` before its `0x28` and `0x2C`.** For the one
+  instant between those writes the bridge claims almost the whole 32-bit MMIO
+  space, including the console and the disk controller. Some machines survive
+  it; an HP Z230 hangs. See
+  [TECHNICAL.md](TECHNICAL.md#the-order-of-the-three-writes).
 - **Do not disable Secure Boot before checking BitLocker** (`manage-bde
   -status`). This is the only step here a power cycle will not undo.
 - **Do not use the minimal UEFI Shell build.** It has no `mm`.
@@ -60,8 +75,15 @@ It reads the machine's PCI layout and writes `rebar.nsh`. It changes nothing.
 It prints the addresses it chose, the `setpci` commands to check them with, and
 the one `mm` read that confirms the addressing before you write anything.
 
-Options: `-o <dir>` where to write, `-d <bdf>` which card, `-m <n>` cap the BAR
-at 2^n MiB.
+Options:
+
+| | |
+|---|---|
+| `-o <dir>` | where to write |
+| `-d <bdf>` | which card |
+| `-m <n>` | cap the BAR at 2^n MiB |
+| `-b <addr>` | place the window at this address, for firmware that publishes none above 4 GiB. Read [below](#machines-with-no-window-above-4-gib) first |
+| `-x` | emit the memory-decode-off write. Off by default; see step 4 |
 
 Steps 1 to 3 are the same work by hand. Step 5 onward applies either way.
 
@@ -109,12 +131,20 @@ Read every register back before going further.
 
     (Bus << 28) | (Device << 20) | (Function << 12) | Register
 
-Order: card's memory decode off, ReBAR control, card's BAR, switch's BAR, then
-the three bridge windows parent to child. Start the file with `echo -off` and
-use no `echo` statements.
+Order: ReBAR control, card's BAR, switch's BAR, then the three bridge windows
+parent to child. **Within each bridge, `0x28` and `0x2C` go before `0x24`** —
+`0x24` is the write that completes the window, and until the upper halves are in
+place it completes it somewhere catastrophic.
 
-The Windows EFI System Partition is a convenient place for it, writable from
-Windows with `mountvol X: /S`.
+Start the file with `echo -off` and use no `echo` statements.
+
+The specification asks for the card's memory decode to be cleared before its BAR
+is resized. The generator leaves that write out, because on two machines here it
+hangs the firmware rather than helping, and two others were fine without it.
+`-x` puts it back. Never use it on the card driving the display.
+
+The Windows EFI System Partition is a convenient place for the script, writable
+from Windows with `mountvol X: /S`.
 
 ### 5. Run it
 
@@ -150,6 +180,24 @@ see the second entry under [Do not](#do-not).
 
 ---
 
+## Machines with no window above 4 GiB
+
+`-b` will place the window anywhere you name, and on Linux that is enough:
+`pci=nocrs` makes the kernel ignore ACPI and the hardware routes the addresses
+fine.
+
+**Windows does not accept it.** Measured on an HP Z230: with the BAR written to
+an address outside the host bridge's `_CRS`, Windows came up with the BAR back
+below 4 GiB and the Resizable BAR control register reprogrammed to a size that
+fits there. It does this silently.
+
+On such a machine the window has to be declared in ACPI before Windows reads it,
+which is a patched DSDT injected at boot and a separate piece of work:
+[intel-arc-win-no4g](https://github.com/the13th-undecimber/intel-arc-win-no4g).
+That procedure uses `-b` and this same script for the second half.
+
+---
+
 ## Worked example
 
 One machine's values, to show the shape of the answer. Lenovo ThinkStation P520,
@@ -169,21 +217,24 @@ Arc A310 at `b5:00.0` in slot 4, GT 1030 driving the display from slot 2.
 `rebar.nsh`:
 
     echo -off
-    mm 0xB50000004 0x0000     -pcie -w 2
     mm 0xB50000428 0x00000C22 -pcie -w 4
     mm 0xB50000018 0x00000000 -pcie -w 4
     mm 0xB5000001C 0x000004C0 -pcie -w 4
     mm 0xB30000010 0x00000000 -pcie -w 4
     mm 0xB30000014 0x000004C1 -pcie -w 4
-    mm 0xB20000024 0xFFF10001 -pcie -w 4
     mm 0xB20000028 0x000004C0 -pcie -w 4
     mm 0xB2000002C 0x000004C1 -pcie -w 4
-    mm 0xB30000024 0xFFF10001 -pcie -w 4
+    mm 0xB20000024 0xFFF10001 -pcie -w 4
     mm 0xB30000028 0x000004C0 -pcie -w 4
     mm 0xB3000002C 0x000004C0 -pcie -w 4
-    mm 0xB40100024 0xFFF10001 -pcie -w 4
+    mm 0xB30000024 0xFFF10001 -pcie -w 4
     mm 0xB40100028 0x000004C0 -pcie -w 4
     mm 0xB4010002C 0x000004C0 -pcie -w 4
+    mm 0xB40100024 0xFFF10001 -pcie -w 4
+
+The run this was taken from also began with `mm 0xB50000004 0x0000 -pcie -w 2`,
+the memory-decode-off write, which is what `-x` emits. It is left out above
+because the generator leaves it out.
 
 ---
 
@@ -198,8 +249,10 @@ enabled**. No warning in Device Manager. oneAPI enumerates the card and Blender'
 Cycles renders on it.
 
 **Nothing else has been tested.** One machine, a handful of boots. Not tested:
-sustained load, sleep and resume, Windows Update, machines with no MMIO window
-above 4 GiB.
+sustained load, sleep and resume, Windows Update.
+
+Machines with no MMIO window above 4 GiB are now covered, but not by this
+procedure alone — see [above](#machines-with-no-window-above-4-gib).
 
 **The BAR resets at every power-off.** Every boot goes through the shell.
 
